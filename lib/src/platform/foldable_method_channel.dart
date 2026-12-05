@@ -27,13 +27,24 @@ class MethodChannelFoldable extends FoldablePlatform {
   final EventChannel eventChannel = const EventChannel(kFoldableEventChannel);
 
   Stream<FoldableData>? _events;
+  int? _lastSequence;
+  FoldableData? _latestSnapshot;
 
   @override
   Future<FoldableData> getSnapshot() async {
     try {
       final Map<Object?, Object?>? raw = await methodChannel
           .invokeMapMethod<Object?, Object?>('getSnapshot');
-      return FoldableCodec.decodeSnapshot(raw);
+      final FoldableData decoded = FoldableCodec.decodeSnapshot(raw);
+      final int? seq = _extractSequence(raw);
+      if (seq != null) {
+        if (_lastSequence != null && seq < _lastSequence!) {
+          return _latestSnapshot ?? decoded;
+        }
+        _lastSequence = seq;
+        _latestSnapshot = decoded;
+      }
+      return decoded;
     } on MissingPluginException {
       // Plugin not registered: another platform, or a hot-restart race.
       return FoldableData.unsupported;
@@ -78,9 +89,17 @@ class MethodChannelFoldable extends FoldablePlatform {
       subscription = eventChannel.receiveBroadcastStream().listen(
         (Object? event) {
           if (event is Map && !controller.isClosed) {
-            controller.add(
-              FoldableCodec.decodeSnapshot(event.cast<Object?, Object?>()),
-            );
+            final Map<Object?, Object?> raw = event.cast<Object?, Object?>();
+            final int? seq = _extractSequence(raw);
+            if (seq != null && _lastSequence != null && seq < _lastSequence!) {
+              return;
+            }
+            final FoldableData decoded = FoldableCodec.decodeSnapshot(raw);
+            if (seq != null) {
+              _lastSequence = seq;
+              _latestSnapshot = decoded;
+            }
+            controller.add(decoded);
           }
         },
         onError: (Object error, StackTrace stack) {
@@ -113,9 +132,16 @@ class MethodChannelFoldable extends FoldablePlatform {
     return controller.stream;
   }
 
+  static int? _extractSequence(Map<Object?, Object?>? raw) {
+    final Object? value = raw?['sequence'];
+    return value is int ? value : (value is num ? value.toInt() : null);
+  }
+
   /// Drops the cached stream so a test can start from a clean slate.
   void debugReset() {
     _events = null;
+    _lastSequence = null;
+    _latestSnapshot = null;
   }
 
   @override

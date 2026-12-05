@@ -1,5 +1,7 @@
 
 
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:foldable/foldable.dart';
@@ -10,8 +12,11 @@ Map<String, Object?> payload({
   required bool isFoldable,
   String status = 'partiallyOpen',
   Object? angle = 97.4,
+  int? sequence,
+  List<Object?> regions = const <Object?>[],
 }) => <String, Object?>{
   'wireVersion': 1,
+  if (sequence != null) 'sequence': sequence,
   'supportLevel': isFoldable ? 'available' : 'unsupported',
   'isFoldable': isFoldable,
   'hingeApiPresent': isFoldable,
@@ -20,7 +25,7 @@ Map<String, Object?> payload({
   'strategy': isFoldable ? 'interactionKVO' : 'none',
   'status': status,
   'angleDegrees': angle,
-  'regions': const <Object?>[],
+  'regions': regions,
 };
 
 void main() {
@@ -229,6 +234,100 @@ void main() {
         HingeStatus.partiallyOpen,
         HingeStatus.fullyOpen,
       ]);
+    });
+  });
+
+  group('snapshot sequence ordering', () {
+    test('stale getSnapshot does not roll back a newer event', () async {
+      final Completer<Map<String, Object?>> staleRefresh =
+          Completer<Map<String, Object?>>();
+      int callCount = 0;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel(kFoldableMethodChannel),
+        (MethodCall call) async {
+          if (call.method != 'getSnapshot') return null;
+          callCount++;
+          if (callCount == 1) {
+            return payload(isFoldable: true, sequence: 1, angle: 180.0);
+          }
+          return staleRefresh.future;
+        },
+      );
+      mockEventHandshake();
+
+      final List<FoldableData> received = <FoldableData>[];
+      platform.events.listen(received.add);
+      await pumpEventQueue();
+
+      final Future<FoldableData> inFlightRefresh = platform.getSnapshot();
+
+      // Newer landscape event arrives while getSnapshot is still in flight.
+      await emit(
+        payload(
+          isFoldable: true,
+          sequence: 3,
+          angle: 180.0,
+          regions: const <Object?>[
+            <String, Object?>{
+              'kind': 'occlusion',
+              'active': true,
+              'left': 869.0,
+              'top': 0.0,
+              'width': 82.0,
+              'height': 134.0,
+            },
+          ],
+        ),
+      );
+      await pumpEventQueue();
+
+      // The in-flight getSnapshot finishes late with an older portrait snapshot.
+      staleRefresh.complete(
+        payload(
+          isFoldable: true,
+          sequence: 2,
+          angle: 180.0,
+          regions: const <Object?>[
+            <String, Object?>{
+              'kind': 'occlusion',
+              'active': true,
+              'left': 535.0,
+              'top': 0.0,
+              'width': 134.0,
+              'height': 82.0,
+            },
+          ],
+        ),
+      );
+
+      final FoldableData result = await inFlightRefresh;
+      expect(result.regions.single.bounds.bottom, 134.0);
+    });
+
+    test('stale event is ignored after a newer getSnapshot', () async {
+      mockMethods(payload(isFoldable: true, sequence: 5, angle: 120.0));
+      mockEventHandshake();
+
+      final List<double?> angles = <double?>[];
+      platform.events.listen((FoldableData d) => angles.add(d.angleDegrees));
+      await pumpEventQueue();
+
+      // Out-of-order older event is dropped.
+      await emit(payload(isFoldable: true, sequence: 4, angle: 90.0));
+      // Newer event is forwarded.
+      await emit(payload(isFoldable: true, sequence: 6, angle: 150.0));
+      await pumpEventQueue();
+
+      expect(angles, <double>[120.0, 150.0]);
+    });
+
+    test('debugReset clears cached sequence', () async {
+      mockMethods(payload(isFoldable: true, sequence: 10, angle: 180.0));
+      expect((await platform.getSnapshot()).angleDegrees, 180.0);
+
+      platform.debugReset();
+      mockMethods(payload(isFoldable: true, sequence: 1, angle: 45.0));
+      expect((await platform.getSnapshot()).angleDegrees, 45.0);
     });
   });
 }
