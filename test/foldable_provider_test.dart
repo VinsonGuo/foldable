@@ -146,15 +146,12 @@ void main() {
           (MethodCall call) async {
             if (call.method != 'getSnapshot') return null;
             snapshotCalls++;
-            // Calls 1 & 2: initial _start() and events stream bootstrap.
             if (snapshotCalls <= 2) {
               return snapshotPayload(
                 sequence: snapshotCalls,
                 occlusion: portraitOcclusion,
               );
             }
-            // Call 3: _refresh() triggered by rotation to landscape; held so
-            // it resolves AFTER the native event channel delivers landscape.
             return staleRotationRefresh.future;
           },
         )
@@ -210,134 +207,14 @@ void main() {
       await tester.pump();
       expect(observedRegions.single.bounds, landscapeOcclusion);
 
-      // Now the earlier in-flight getSnapshot() returns stale portrait (seq 3).
+      // Earlier in-flight getSnapshot() returns stale portrait (seq 3).
       staleRotationRefresh.complete(
         snapshotPayload(sequence: 3, occlusion: portraitOcclusion),
       );
       await tester.pump();
       await tester.pump();
 
-      // Must keep landscape regions instead of regressing to 82pt portrait.
       expect(observedRegions.single.bounds, landscapeOcclusion);
     },
   );
-
-  testWidgets('overlapping refreshes ignore stale earlier responses', (
-    WidgetTester tester,
-  ) async {
-    final Completer<FoldableData> refresh1 = Completer<FoldableData>();
-    final Completer<FoldableData> refresh2 = Completer<FoldableData>();
-    int calls = 0;
-
-    final _FakePlatform platform = _FakePlatform(
-      onSnapshot: () {
-        calls++;
-        if (calls == 1) return Future<FoldableData>.value(dataFor(HingeStatus.closed));
-        if (calls == 2) return refresh1.future;
-        return refresh2.future;
-      },
-    );
-    addTearDown(platform.dispose);
-
-    late HingeStatus seenStatus;
-    Widget buildAt(Size size) => MediaQuery(
-      data: MediaQueryData(size: size),
-      child: FoldableProvider(
-        platform: platform,
-        child: Builder(
-          builder: (BuildContext context) {
-            seenStatus = DuoMediaQuery.statusOf(context);
-            return const SizedBox();
-          },
-        ),
-      ),
-    );
-
-    await tester.pumpWidget(buildAt(const Size(400, 800)));
-    await tester.pump();
-    expect(seenStatus, HingeStatus.closed);
-
-    await tester.pumpWidget(buildAt(const Size(669, 951)));
-    await tester.pumpWidget(buildAt(const Size(951, 669)));
-    expect(calls, 3);
-
-    refresh2.complete(dataFor(HingeStatus.fullyOpen));
-    await tester.pump();
-    await tester.pump();
-    expect(seenStatus, HingeStatus.fullyOpen);
-
-    refresh1.complete(dataFor(HingeStatus.partiallyOpen));
-    await tester.pump();
-    await tester.pump();
-    expect(seenStatus, HingeStatus.fullyOpen);
-  });
-
-  testWidgets('180-degree flip changing viewPadding refreshes snapshot', (
-    WidgetTester tester,
-  ) async {
-    const Rect rightCluster = Rect.fromLTRB(869, 0, 951, 134);
-    const Rect leftCluster = Rect.fromLTRB(0, 0, 82, 134);
-    int calls = 0;
-
-    FoldableData withOcclusion(Rect rect) => dataFor(HingeStatus.fullyOpen)
-        .copyWith(
-          regions: <ReservedRegion>[
-            ReservedRegion(
-              kind: ReservedRegionKind.occlusion,
-              bounds: rect,
-              isActive: true,
-            ),
-          ],
-        );
-
-    final _FakePlatform platform = _FakePlatform(
-      onSnapshot: () async {
-        calls++;
-        return withOcclusion(calls == 1 ? rightCluster : leftCluster);
-      },
-    );
-    addTearDown(platform.dispose);
-
-    late List<ReservedRegion> seenRegions;
-    Widget buildWithPadding(EdgeInsets viewPadding) => MediaQuery(
-      data: MediaQueryData(size: const Size(951, 669), viewPadding: viewPadding),
-      child: FoldableProvider(
-        platform: platform,
-        child: Builder(
-          builder: (BuildContext context) {
-            seenRegions = DuoMediaQuery.regionsOf(context);
-            return const SizedBox();
-          },
-        ),
-      ),
-    );
-
-    await tester.pumpWidget(buildWithPadding(const EdgeInsets.only(right: 82)));
-    await tester.pump();
-    expect(seenRegions.single.bounds, rightCluster);
-
-    // Same size, flipped viewPadding (180° landscape rotation).
-    await tester.pumpWidget(buildWithPadding(const EdgeInsets.only(left: 82)));
-    await tester.pump();
-    expect(calls, 2);
-    expect(seenRegions.single.bounds, leftCluster);
-  });
-}
-
-class _FakePlatform extends FoldablePlatform {
-  _FakePlatform({required this.onSnapshot});
-
-  final Future<FoldableData> Function() onSnapshot;
-  final StreamController<FoldableData> _controller =
-      StreamController<FoldableData>.broadcast();
-
-  @override
-  Future<FoldableData> getSnapshot() => onSnapshot();
-
-  @override
-  Stream<FoldableData> get events => _controller.stream;
-
-  void dispose() {
-    _controller.close();
-  }
 }

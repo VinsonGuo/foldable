@@ -30,9 +30,6 @@ public class FoldablePlugin: NSObject, FlutterPlugin {
       hingeSource: instance.hingeSource,
       snapshotBuilder: { [weak instance] reading in
         instance?.snapshot(with: reading) ?? [:]
-      },
-      onCancelCallback: { [weak instance] in
-        instance?.lastRegionSignature = ""
       })
     instance.streamHandler = handler
 
@@ -88,33 +85,21 @@ public class FoldablePlugin: NSObject, FlutterPlugin {
   /// read outside layout. So a view with no content reads them in its
   /// `layoutSubviews`, which is all it takes.
   private func observeRegionLayout(in host: UIView) {
-    if let existing = regionObserver, existing.superview === host {
-      return
-    }
-    regionObserver?.removeFromSuperview()
-    lastRegionSignature = ""
-
+    guard regionObserver == nil else { return }
     let observer = RegionLayoutObserver(frame: host.bounds)
     observer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     observer.isUserInteractionEnabled = false
     observer.onLayout = { [weak self] view in
       guard let self = self else { return }
-      // Always read regions during layout so UIKit keeps tracking region
-      // changes even before Dart subscribes to the event channel.
       let signature = self.regions(in: view)
         .map { "\($0.kind.rawValue):\($0.isActive):\($0.frame)" }
         .joined(separator: "|")
+      guard signature != self.lastRegionSignature else { return }
+      self.lastRegionSignature = signature
       // A device that has settled as having no hinge has already had its
       // stream closed; there is nothing left to tell it.
       guard self.hingeSource.hasHinge != false else { return }
-      // Do not advance `lastRegionSignature` until a listener is attached,
-      // otherwise a change before subscription would be silently swallowed.
-      guard let handler = self.streamHandler, handler.hasListener else {
-        return
-      }
-      guard signature != self.lastRegionSignature else { return }
-      self.lastRegionSignature = signature
-      handler.emit(self.hingeSource.currentReading)
+      self.streamHandler?.emit(self.hingeSource.currentReading)
     }
     host.insertSubview(observer, at: 0)
     regionObserver = observer
@@ -203,21 +188,14 @@ final class HingeStreamHandler: NSObject, FlutterStreamHandler {
 
   private let hingeSource: HingeSource
   private let snapshotBuilder: (HingeReading?) -> [String: Any]
-  private let onCancelCallback: (() -> Void)?
   private var sink: FlutterEventSink?
-
-  var hasListener: Bool {
-    return sink != nil
-  }
 
   init(
     hingeSource: HingeSource,
-    snapshotBuilder: @escaping (HingeReading?) -> [String: Any],
-    onCancelCallback: (() -> Void)? = nil
+    snapshotBuilder: @escaping (HingeReading?) -> [String: Any]
   ) {
     self.hingeSource = hingeSource
     self.snapshotBuilder = snapshotBuilder
-    self.onCancelCallback = onCancelCallback
     super.init()
   }
 
@@ -249,15 +227,12 @@ final class HingeStreamHandler: NSObject, FlutterStreamHandler {
 
   func onCancel(withArguments arguments: Any?) -> FlutterError? {
     sink = nil
-    onCancelCallback?()
     return nil
   }
 
   /// Forwards an update, and closes the stream once it is known there is no
   /// hinge, so a listener is never left waiting on a device that has none.
   func emit(_ reading: HingeReading?) {
-    // Build the snapshot on the main thread so UIKit reads and the monotonic
-    // `snapshotSequence` stay strictly ordered with `getSnapshot` calls.
     let deliver = { [weak self] in
       guard let self = self, let sink = self.sink else { return }
       let payload = self.snapshotBuilder(reading)

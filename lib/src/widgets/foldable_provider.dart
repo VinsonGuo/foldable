@@ -62,9 +62,6 @@ class _FoldableProviderState extends State<FoldableProvider> {
   AppLifecycleListener? _lifecycle;
   bool _warnedAboutUpstream = false;
   Size? _lastSize;
-  EdgeInsets? _lastViewPadding;
-  int _lifecycleEpoch = 0;
-  int _refreshToken = 0;
 
   FoldablePlatform get _platform => widget.platform ?? FoldablePlatform.instance;
 
@@ -77,18 +74,14 @@ class _FoldableProviderState extends State<FoldableProvider> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // Size classes and corner occlusions change without the hinge moving:
-    // entering Split View, rotating 90° or 180°, or opening the device.
-    // A 180° rotation keeps `size` identical while swapping `viewPadding`, so
-    // watch both.
+    // Size classes change without the hinge moving: entering Split View,
+    // rotating, or opening the device. The event stream only runs on hardware
+    // that has a hinge, so the window size is what tells us to re-read them.
     final Size size = MediaQuery.sizeOf(context);
-    final EdgeInsets viewPadding = MediaQuery.viewPaddingOf(context);
-    if ((_lastSize != null && size != _lastSize) ||
-        (_lastViewPadding != null && viewPadding != _lastViewPadding)) {
+    if (_lastSize != null && size != _lastSize) {
       _refresh();
     }
     _lastSize = size;
-    _lastViewPadding = viewPadding;
   }
 
   @override
@@ -104,7 +97,6 @@ class _FoldableProviderState extends State<FoldableProvider> {
   }
 
   void _start() {
-    final int epoch = _lifecycleEpoch;
     if (widget.debugData != null) {
       _subscription = widget.debugData!.listen(_apply);
       return;
@@ -113,13 +105,10 @@ class _FoldableProviderState extends State<FoldableProvider> {
     // Capability detection goes through the one-shot query, never the stream:
     // EventChannel swallows activation failures, so a silent stream cannot be
     // told apart from a missing plugin.
-    final int token = ++_refreshToken;
     unawaited(
       _platform.getSnapshot().then((FoldableData snapshot) {
-        if (!mounted || epoch != _lifecycleEpoch) return;
-        if (token == _refreshToken) {
-          _apply(snapshot);
-        }
+        if (!mounted) return;
+        _apply(snapshot);
         // The platform reports the absence of a hinge only through a hinge
         // update, so the first snapshot may still be `unknown`. Subscribe
         // unless support is definitively absent; on a device without a
@@ -137,8 +126,6 @@ class _FoldableProviderState extends State<FoldableProvider> {
   }
 
   void _stop() {
-    _lifecycleEpoch++;
-    _refreshToken++;
     _subscription?.cancel();
     _subscription = null;
     _lifecycle?.dispose();
@@ -146,15 +133,9 @@ class _FoldableProviderState extends State<FoldableProvider> {
   }
 
   void _refresh() {
-    if (widget.debugData != null) return;
-    final int epoch = _lifecycleEpoch;
-    final int token = ++_refreshToken;
     unawaited(
       _platform.getSnapshot().then((FoldableData snapshot) {
-        if (!mounted || epoch != _lifecycleEpoch || token != _refreshToken) {
-          return;
-        }
-        _apply(snapshot);
+        if (mounted) _apply(snapshot);
       }),
     );
   }
@@ -166,20 +147,14 @@ class _FoldableProviderState extends State<FoldableProvider> {
       status: next.status,
     );
 
-    final List<DisplayFeature> nextFeatures = listEquals(features, _features)
-        ? _features
-        : features;
-    final FoldableData resolved = next.copyWith(displayFeatures: nextFeatures);
-    if (resolved == _data && identical(nextFeatures, _features)) {
-      return;
-    }
-
     setState(() {
       // Keep the previous list instance when the contents are unchanged.
       // MediaQuery compares its display feature list by identity, so handing
       // it a fresh equal list every frame would rebuild every dependent.
-      _features = nextFeatures;
-      _data = resolved;
+      if (!listEquals(features, _features)) {
+        _features = features;
+      }
+      _data = next.copyWith(displayFeatures: _features);
     });
   }
 

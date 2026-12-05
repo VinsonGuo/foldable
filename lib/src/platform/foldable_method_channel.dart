@@ -35,16 +35,7 @@ class MethodChannelFoldable extends FoldablePlatform {
     try {
       final Map<Object?, Object?>? raw = await methodChannel
           .invokeMapMethod<Object?, Object?>('getSnapshot');
-      final FoldableData decoded = FoldableCodec.decodeSnapshot(raw);
-      final int? seq = _extractSequence(raw);
-      if (seq != null) {
-        if (_lastSequence != null && seq < _lastSequence!) {
-          return _latestSnapshot ?? decoded;
-        }
-        _lastSequence = seq;
-        _latestSnapshot = decoded;
-      }
-      return decoded;
+      return _decodeIfCurrent(raw) ?? _latestSnapshot!;
     } on MissingPluginException {
       // Plugin not registered: another platform, or a hot-restart race.
       return FoldableData.unsupported;
@@ -89,17 +80,12 @@ class MethodChannelFoldable extends FoldablePlatform {
       subscription = eventChannel.receiveBroadcastStream().listen(
         (Object? event) {
           if (event is Map && !controller.isClosed) {
-            final Map<Object?, Object?> raw = event.cast<Object?, Object?>();
-            final int? seq = _extractSequence(raw);
-            if (seq != null && _lastSequence != null && seq < _lastSequence!) {
-              return;
+            final FoldableData? decoded = _decodeIfCurrent(
+              event.cast<Object?, Object?>(),
+            );
+            if (decoded != null) {
+              controller.add(decoded);
             }
-            final FoldableData decoded = FoldableCodec.decodeSnapshot(raw);
-            if (seq != null) {
-              _lastSequence = seq;
-              _latestSnapshot = decoded;
-            }
-            controller.add(decoded);
           }
         },
         onError: (Object error, StackTrace stack) {
@@ -132,9 +118,19 @@ class MethodChannelFoldable extends FoldablePlatform {
     return controller.stream;
   }
 
-  static int? _extractSequence(Map<Object?, Object?>? raw) {
-    final Object? value = raw?['sequence'];
-    return value is int ? value : (value is num ? value.toInt() : null);
+  /// Decodes [raw] unless its native sequence is older than a snapshot already
+  /// observed, in which case `null` is returned.
+  FoldableData? _decodeIfCurrent(Map<Object?, Object?>? raw) {
+    final int? seq = (raw?['sequence'] as num?)?.toInt();
+    if (seq != null && _lastSequence != null && seq < _lastSequence!) {
+      return null;
+    }
+    final FoldableData decoded = FoldableCodec.decodeSnapshot(raw);
+    if (seq != null) {
+      _lastSequence = seq;
+      _latestSnapshot = decoded;
+    }
+    return decoded;
   }
 
   /// Drops the cached stream so a test can start from a clean slate.
